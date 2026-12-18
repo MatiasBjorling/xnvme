@@ -16,7 +16,7 @@ static const char *g_nthreads_env = "XNVME_BE_THRPOOL_ASYNC_NTHREADS";
 static const int g_nthreads_def = 4;
 
 struct _thrpool_entry {
-	struct xnvme_dev *dev;
+	uint64_t zone;
 	struct xnvme_cmd_ctx *ctx;
 
 	void *data;
@@ -27,6 +27,7 @@ struct _thrpool_entry {
 	uint32_t is_vectored;
 
 	STAILQ_ENTRY(_thrpool_entry) link;
+	SLIST_ENTRY(_thrpool_entry) writer;
 };
 
 struct _thrpool_qp {
@@ -34,6 +35,7 @@ struct _thrpool_qp {
 
 	pthread_mutex_t sq_mutex;
 	STAILQ_HEAD(, _thrpool_entry) sq; ///< Submission queue
+	SLIST_HEAD(, _thrpool_entry) writers; ///< Active zone writes, protected by sq_mutex
 	pthread_cond_t sq_cond;
 
 	pthread_mutex_t cq_mutex;
@@ -82,6 +84,7 @@ _thrpool_qp_alloc(struct _thrpool_qp **qp, uint32_t capacity)
 	memset((*qp), 0, nbytes);
 
 	STAILQ_INIT(&(*qp)->sq);
+	SLIST_INIT(&(*qp)->writers);
 	STAILQ_INIT(&(*qp)->cq);
 	STAILQ_INIT(&(*qp)->rp);
 
@@ -111,6 +114,31 @@ _thrpool_qp_alloc(struct _thrpool_qp **qp, uint32_t capacity)
 	return 0;
 }
 
+// Claim the first runnable command in FIFO order. Only ordinary writes to
+// the same zone contend for a write pointer; reads and appends can proceed.
+static struct _thrpool_entry *
+thrpool_dequeue(struct _thrpool_qp *qp)
+{
+	struct _thrpool_entry *entry, *active;
+
+	STAILQ_FOREACH(entry, &qp->sq, link) {
+		if (entry->zone != UINT64_MAX) {
+			SLIST_FOREACH(active, &qp->writers, writer) {
+				if (active->zone == entry->zone) {
+					break;
+				}
+			}
+			if (active) {
+				continue;
+			}
+			SLIST_INSERT_HEAD(&qp->writers, entry, writer);
+		}
+		STAILQ_REMOVE(&qp->sq, entry, _thrpool_entry, link);
+		return entry;
+	}
+	return NULL;
+}
+
 static int
 _thrpool_thread_loop(void *arg)
 {
@@ -127,10 +155,8 @@ _thrpool_thread_loop(void *arg)
 			return -err;
 		}
 
-		entry = STAILQ_FIRST(&qp->sq);
-		while (!entry && !queue->threads_stop) {
+		while (!queue->threads_stop && !(entry = thrpool_dequeue(qp))) {
 			pthread_cond_wait(&qp->sq_cond, &qp->sq_mutex);
-			entry = STAILQ_FIRST(&qp->sq);
 		}
 
 		if (queue->threads_stop) {
@@ -140,7 +166,6 @@ _thrpool_thread_loop(void *arg)
 			return 0;
 		}
 
-		STAILQ_REMOVE_HEAD(&qp->sq, link);
 		if (pthread_mutex_unlock(&qp->sq_mutex)) {
 			XNVME_DEBUG("FAILED: pthread_mutex_unlock()");
 		}
@@ -163,6 +188,12 @@ _thrpool_thread_loop(void *arg)
 					XNVME_STATUS_CODE_TYPE_VENDOR);
 			}
 			XNVME_DEBUG("FAILED: sync.cmd_io{v}(), err: %d", err);
+		}
+
+		if (entry->zone != UINT64_MAX) {
+			pthread_mutex_lock(&qp->sq_mutex);
+			SLIST_REMOVE(&qp->writers, entry, _thrpool_entry, writer);
+			pthread_mutex_unlock(&qp->sq_mutex);
 		}
 
 		err = pthread_mutex_lock(&qp->cq_mutex);
@@ -371,6 +402,16 @@ thrpool_async_reap(struct xnvme_queue *q, struct xnvme_cmd_ctx **completions, ui
 	return 0;
 }
 
+static inline uint64_t
+thrpool_write_zone(const struct xnvme_cmd_ctx *ctx)
+{
+	if (ctx->cmd.common.opcode == XNVME_SPEC_NVM_OPC_WRITE &&
+	    ctx->dev->geo.type == XNVME_GEO_ZONED) {
+		return ctx->cmd.nvm.slba / ctx->dev->geo.nsect;
+	}
+	return UINT64_MAX;
+}
+
 static inline int
 thrpool_async_cmd_io(struct xnvme_cmd_ctx *ctx, void *dbuf, size_t dbuf_nbytes, void *mbuf,
 		     size_t mbuf_nbytes)
@@ -386,7 +427,7 @@ thrpool_async_cmd_io(struct xnvme_cmd_ctx *ctx, void *dbuf, size_t dbuf_nbytes, 
 	}
 	STAILQ_REMOVE_HEAD(&qp->rp, link);
 
-	entry->dev = ctx->dev;
+	entry->zone = thrpool_write_zone(ctx);
 	entry->ctx = ctx;
 
 	entry->data = dbuf;
@@ -434,7 +475,7 @@ thrpool_async_cmd_iov(struct xnvme_cmd_ctx *ctx, struct iovec *dvec, size_t dvec
 	}
 	STAILQ_REMOVE_HEAD(&qp->rp, link);
 
-	entry->dev = ctx->dev;
+	entry->zone = thrpool_write_zone(ctx);
 	entry->ctx = ctx;
 
 	entry->data = dvec;
