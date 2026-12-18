@@ -87,6 +87,11 @@ xnvme_be_linux_nvme_map_cpl(struct xnvme_cmd_ctx *ctx, unsigned long ioctl_req, 
 {
 	struct _kernel_cpl *kcpl = (void *)&ctx->cpl;
 
+	if (res < 0) {
+		xnvme_be_linux_nvme_map_errno(ctx, -res);
+		return 0;
+	}
+
 	switch (ioctl_req) {
 	case NVME_IOCTL_ADMIN_CMD:
 	case NVME_IOCTL_IO_CMD:
@@ -123,13 +128,8 @@ xnvme_be_linux_nvme_map_cpl(struct xnvme_cmd_ctx *ctx, unsigned long ioctl_req, 
 	ctx->cpl.sqhd = 0;
 	ctx->cpl.sqid = 0;
 	ctx->cpl.cid = 0;
-	ctx->cpl.status = 0;
-	if (res) {
-		ctx->cpl.status =
-			xnvme_bits_set(ctx->cpl.status, XNVME_SPEC_CQE_STATUS_SC, res & 0xFF);
-		ctx->cpl.status = xnvme_bits_set(ctx->cpl.status, XNVME_SPEC_CQE_STATUS_SCT,
-						 (res >> 8) & 0x7);
-	}
+	// Linux strips only the phase bit. Preserve CRD, MORE and DNR as well as SCT/SC.
+	ctx->cpl.status = (uint16_t)((unsigned)res << 1);
 
 	return 0;
 }
