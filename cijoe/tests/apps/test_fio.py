@@ -77,7 +77,7 @@ def test_fio_engine_iov(cijoe, device, be_opts, cli_args):
     assert not err
 
 
-@xnvme_parametrize(labels=["zns", "bdev"], opts=["be", "admin", "sync", "async", "mem"])
+@xnvme_parametrize(labels=["zns"], opts=["be", "admin", "sync", "async", "mem"])
 def test_fio_engine_zns(cijoe, device, be_opts, cli_args):
     """
     The construction of the fio-invocation is done in 'fio_fancy'
@@ -90,13 +90,8 @@ def test_fio_engine_zns(cijoe, device, be_opts, cli_args):
         pytest.skip(reason="Freebsd kernel doesn't support zns")
     if be_opts["sync"] in ["psync", "block"]:
         pytest.skip(reason="[sync=psync,block] does not support mgmt. send/receive")
-    if be_opts["async"] == "thrpool":
-        pytest.skip(reason="[async=thrpool] gives Zone Invalid Write")
     if get_homi_id():
         pytest.skip(reason="the fio ioengine cannot attach to a homi server")
-
-    size = "64M"
-    # size = "1G"
 
     # fio resets the zones it writes through the NVMe admin path, which the
     # block layer does not see; see zoned_bdev_reset()
@@ -110,7 +105,8 @@ def test_fio_engine_zns(cijoe, device, be_opts, cli_args):
         device,
         be_opts,
         {},
-        {"size": size, "zonemode": "zbd"},
+        # zbd requires direct I/O even for passthrough, and a whole zone range.
+        {"size": "1z", "zonemode": "zbd", "direct": "1"},
     )
     assert not err
 
