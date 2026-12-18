@@ -382,7 +382,7 @@ exit:
 }
 
 static int
-cmd_write(struct xnvme_cli *cli)
+cmd_write_or_append(struct xnvme_cli *cli, bool append)
 {
 	struct xnvme_dev *dev = cli->args.dev;
 	struct xnvme_cmd_ctx ctx = {0};
@@ -397,12 +397,7 @@ cmd_write(struct xnvme_cli *cli)
 
 	xnvme_dev_get_cmd_ctx(dev, &ctx);
 
-	switch (geo->type) {
-	case XNVME_GEO_CONVENTIONAL:
-	case XNVME_GEO_ZONED:
-		break;
-	default:
-		XNVME_DEBUG("FAILED: not nvm / zns, got; %d", geo->type);
+	if (geo->type != XNVME_GEO_ZONED && (append || geo->type != XNVME_GEO_CONVENTIONAL)) {
 		return -EINVAL;
 	}
 	if (!cli->given[XNVME_CLI_OPT_NSID]) {
@@ -412,7 +407,8 @@ cmd_write(struct xnvme_cli *cli)
 	dbuf_nbytes = (nlb + 1) * geo->lba_nbytes;
 	mbuf_nbytes = geo->lba_extended ? 0 : (nlb + 1) * geo->nbytes_oob;
 
-	xnvme_cli_pinf("Writing nsid: 0x%x, slba: 0x%016lx, nlb: %zu", nsid, slba, nlb);
+	xnvme_cli_pinf("%s nsid: 0x%x, slba: 0x%016" PRIx64 ", nlb: %zu",
+		       append ? "Zone Append" : "Writing", nsid, slba, nlb);
 
 	xnvme_cli_pinf("Alloc/fill dbuf, dbuf_nbytes: %zu", dbuf_nbytes);
 	dbuf = xnvme_buf_alloc(dev, dbuf_nbytes);
@@ -438,7 +434,8 @@ cmd_write(struct xnvme_cli *cli)
 			goto exit;
 		}
 
-		err = xnvme_buf_fill(mbuf, mbuf_nbytes, "anum");
+		err = xnvme_buf_fill(mbuf, mbuf_nbytes,
+				     cli->args.meta_input ? cli->args.meta_input : "anum");
 		if (err) {
 			xnvme_cli_perr("xnvme_buf_fill()", err);
 			goto exit;
@@ -446,12 +443,16 @@ cmd_write(struct xnvme_cli *cli)
 	}
 
 	xnvme_cli_pinf("Sending the command...");
-	err = xnvme_nvm_write(&ctx, nsid, slba, nlb, dbuf, mbuf);
+	err = append ? xnvme_znd_append(&ctx, nsid, slba, nlb, dbuf, mbuf)
+		     : xnvme_nvm_write(&ctx, nsid, slba, nlb, dbuf, mbuf);
 	if (err || xnvme_cmd_ctx_cpl_status(&ctx)) {
-		xnvme_cli_perr("xnvme_nvm_write()", err);
+		xnvme_cli_perr(append ? "xnvme_znd_append()" : "xnvme_nvm_write()", err);
 		xnvme_cmd_ctx_pr(&ctx, XNVME_PR_DEF);
 		err = err ? err : -EIO;
 		goto exit;
+	}
+	if (append) {
+		xnvme_cli_pinf("Appended to slba: 0x%016" PRIx64, ctx.cpl.result);
 	}
 
 exit:
@@ -462,60 +463,15 @@ exit:
 }
 
 static int
+cmd_write(struct xnvme_cli *cli)
+{
+	return cmd_write_or_append(cli, false);
+}
+
+static int
 cmd_append(struct xnvme_cli *cli)
 {
-	struct xnvme_dev *dev = cli->args.dev;
-	struct xnvme_cmd_ctx ctx = {0};
-	const struct xnvme_geo *geo = xnvme_dev_get_geo(dev);
-	uint64_t nsid = cli->args.nsid;
-	const uint64_t zslba = cli->args.slba;
-	uint16_t nlb = cli->args.nlb;
-	size_t dbuf_nbytes;
-	char *dbuf;
-	int err;
-
-	xnvme_dev_get_cmd_ctx(dev, &ctx);
-
-	if (geo->type != XNVME_GEO_ZONED) {
-		XNVME_DEBUG("FAILED: not zns, got; %d", geo->type);
-		return EINVAL;
-	}
-
-	dbuf_nbytes = (size_t)geo->nbytes * (size_t)(nlb + 1);
-	if (!cli->given[XNVME_CLI_OPT_NSID]) {
-		nsid = xnvme_dev_get_nsid(cli->args.dev);
-	}
-
-	xnvme_cli_pinf("Zone Append nlb: %d to zslba: 0x%016lx", nlb, zslba);
-
-	xnvme_cli_pinf("Allocating dbuf");
-	dbuf = xnvme_buf_alloc(dev, dbuf_nbytes);
-	if (!dbuf) {
-		err = -errno;
-		xnvme_cli_perr("xnvme_buf_alloc()", err);
-		goto exit;
-	}
-
-	err = xnvme_buf_fill(dbuf, dbuf_nbytes, "anum");
-	if (err) {
-		xnvme_cli_perr("xnvme_buf_fill()", err);
-		goto exit;
-	}
-
-	err = xnvme_znd_append(&ctx, nsid, zslba, nlb, dbuf, NULL);
-	if (err || xnvme_cmd_ctx_cpl_status(&ctx)) {
-		xnvme_cli_perr("xnvme_znd_append()", err);
-		xnvme_cmd_ctx_pr(&ctx, XNVME_PR_DEF);
-		err = err ? err : -EIO;
-		goto exit;
-	}
-
-	xnvme_cli_pinf("Appended to slba: 0x%016x", ctx.cpl.cdw0);
-
-exit:
-	xnvme_buf_free(dev, dbuf);
-
-	return err;
+	return cmd_write_or_append(cli, true);
 }
 
 static int

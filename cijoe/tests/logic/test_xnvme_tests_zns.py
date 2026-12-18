@@ -60,11 +60,12 @@ def test_append(cijoe, device, be_opts, cli_args):
     err, _ = cijoe.run(f"xnvme test zns mgmt-reset {admin_args} --slba {slba}")
     assert not err
 
-    for _ in range(3):
-        err, _ = cijoe.run(
+    for index in range(3):
+        err, state = cijoe.run(
             f"xnvme test zns append {cli_args} --slba {slba} --nlb {nlb}"
         )
         assert not err
+        assert f"Appended to slba: 0x{index * (int(nlb) + 1):016x}" in state.output()
 
 
 @xnvme_parametrize(labels=["zns"], opts=["be", "admin", "sync"])
