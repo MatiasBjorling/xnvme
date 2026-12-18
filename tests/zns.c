@@ -198,7 +198,7 @@ cmd_report(struct xnvme_cli *cli)
 	if (cli->args.data_output) {
 		xnvme_cli_pinf("dumping to: '%s'", cli->args.data_output);
 		xnvme_cli_pinf("NOTE: log-header is omitted, only entries");
-		err = xnvme_buf_to_file((char *)report->storage, report->report_nbytes,
+		err = xnvme_buf_to_file((char *)report->storage, report->entries_nbytes,
 					cli->args.data_output);
 		if (err) {
 			xnvme_cli_perr("xnvme_buf_to_file()", err);
