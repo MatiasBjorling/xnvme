@@ -54,8 +54,8 @@ cmd_transition(struct xnvme_cli *cli)
 		}
 
 		if (zone.zs != actions[i].state) {
-			xnvme_cli_perr("zone.zs: %u != expected: %u", actions[i].state);
-			err = EIO;
+			xnvme_cli_pinf("zone.zs: %u != expected: %u", zone.zs, actions[i].state);
+			err = -EIO;
 			goto exit;
 		}
 	}
@@ -63,7 +63,7 @@ cmd_transition(struct xnvme_cli *cli)
 	xnvme_cli_pinf("LGTM");
 
 exit:
-	return err < 0 ? err : 0;
+	return err;
 }
 
 /**
