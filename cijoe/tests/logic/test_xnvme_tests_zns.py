@@ -1,3 +1,5 @@
+import re
+
 import pytest
 
 from ..conftest import get_osname, xnvme_cli_args, xnvme_parametrize
@@ -70,8 +72,17 @@ def test_report_all(cijoe, device, be_opts, cli_args):
     if be_opts["sync"] == "psync":
         pytest.skip(reason="ENOSYS: psync(pwrite/pread) cannot do mgmt send/receive")
 
-    err, _ = cijoe.run(f"xnvme test zns report {cli_args}")
-    assert not err
+    err, state = cijoe.run(f"xnvme test zns report {cli_args}")
+    assert not err, state.output()
+    starts = re.findall(r"- \{zslba: (0x[0-9a-fA-F]+),", state.output())
+    assert starts
+    last = starts[-1]
+    for limit in (0, min(2, len(starts))):
+        err, state = cijoe.run(
+            f"xnvme test zns report {cli_args} --slba {last} --limit {limit}"
+        )
+        assert not err, state.output()
+        assert re.findall(r"- \{zslba: (0x[0-9a-fA-F]+),", state.output()) == [last]
 
 
 @xnvme_parametrize(labels=["zns"], opts=["be", "admin", "sync"])

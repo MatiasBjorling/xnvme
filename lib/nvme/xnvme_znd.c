@@ -8,13 +8,6 @@
 #include <xnvme_dev.h>
 #include <xnvme_spec.h>
 
-/**
- * TODO: there should be a bunch of boundary checks here, e.g. slba + limit >
- * nzones * zcap... round down slba to zslba... all that jazz...
- *
- * Allocate struct 'znd_report' with memory allowing it to contain all
- * zone-entries, despite the intended 'limit'
- */
 static inline struct xnvme_znd_report *
 znd_report_init(struct xnvme_dev *dev, uint64_t slba, size_t limit, uint8_t extended)
 {
@@ -24,14 +17,14 @@ znd_report_init(struct xnvme_dev *dev, uint64_t slba, size_t limit, uint8_t exte
 		zns->lbafe[xnvme_bits_get(nvm->flbas, XNVME_SPEC_IDFY_NS_FLBAS_FORMAT)].zdes * 64;
 	const struct xnvme_geo *geo = xnvme_dev_get_geo(dev);
 	const size_t zd_nbytes = sizeof(struct xnvme_spec_znd_descr);
+	const uint64_t first = slba / geo->nsect;
 	size_t nentries;
 	size_t zrent_nbytes;
 	size_t entries_nbytes;
 	size_t report_nbytes;
 	struct xnvme_znd_report *report;
 
-	if (geo->type != XNVME_GEO_ZONED) {
-		XNVME_DEBUG("FAILED: device is not zoned, got; %d", geo->type);
+	if (first >= geo->nzone || limit > geo->nzone) {
 		errno = EINVAL;
 		return NULL;
 	}
@@ -42,16 +35,17 @@ znd_report_init(struct xnvme_dev *dev, uint64_t slba, size_t limit, uint8_t exte
 		return NULL;
 	}
 
-	// Determine number of entries
-	nentries = limit ? limit : geo->nzone;
-	if (nentries > geo->nzone) {
-		XNVME_DEBUG("FAILED: nentries: %zu > geo->nzone: %u", nentries, geo->nzone);
-		errno = EINVAL;
-		return NULL;
+	nentries = geo->nzone - first;
+	if (limit && limit < nentries) {
+		nentries = limit;
 	}
 
 	// Determine size of an entry
 	zrent_nbytes = extended ? zd_nbytes + zdext_nbytes : zd_nbytes;
+	if (nentries > (SIZE_MAX - sizeof(*report)) / zrent_nbytes) {
+		errno = EOVERFLOW;
+		return NULL;
+	}
 
 	entries_nbytes = nentries * zrent_nbytes;
 	report_nbytes = sizeof(*report) + entries_nbytes;
@@ -75,32 +69,19 @@ znd_report_init(struct xnvme_dev *dev, uint64_t slba, size_t limit, uint8_t exte
 	report->entries_nbytes = entries_nbytes;
 	report->report_nbytes = report_nbytes;
 
-	// TODO: round to zslba, that is, do not assume that slba is a zslba
-	report->zslba = slba;
-
-	// TODO: check boundary
-	report->zelba = slba + (report->nentries - 1) * geo->nsect;
+	report->zslba = first * geo->nsect;
+	report->zelba = report->zslba + (nentries - 1) * geo->nsect;
 
 	return report;
 }
 
-/**
- * At this point then dev->geo has been filled and we can rely on the derived
- * value for dev->geo.nzone instead of probing for it here.
- *
- * As such, we can choose to skip the header for the log, or defensively fetch
- * and verify that is matches dev->geo.nzone.
- *
- * zd_nbytes: Zone Descriptor Size in BYTES
- * zdext_nbytes: Zone Descriptor Extension Size in BYTES
- * zrent_nbytes: Size of an entry in the report, that is, descr + ext
- */
 struct xnvme_znd_report *
 xnvme_znd_report_from_dev(struct xnvme_dev *dev, uint64_t slba, size_t limit, uint8_t extended)
 {
 	const struct xnvme_geo *geo = xnvme_dev_get_geo(dev);
 	struct xnvme_cmd_ctx ctx = {0};
 	const uint32_t nsid = xnvme_dev_get_nsid(dev);
+	const size_t hdr_nbytes = sizeof(struct xnvme_spec_znd_report_hdr);
 	size_t dbuf_nentries_max;
 	size_t dbuf_nbytes;
 	void *dbuf;
@@ -124,21 +105,14 @@ xnvme_znd_report_from_dev(struct xnvme_dev *dev, uint64_t slba, size_t limit, ui
 		return NULL;
 	}
 
-	dbuf_nentries_max = (geo->mdts_nbytes / report->zrent_nbytes) + 2;
-	do {
-		--dbuf_nentries_max;
-
-		dbuf_nbytes = report->zrent_nbytes * dbuf_nentries_max;
-		dbuf_nbytes += sizeof(*report);
-	} while ((dbuf_nbytes > geo->mdts_nbytes) && dbuf_nentries_max);
-
-	XNVME_DEBUG("INFO: dbuf_nentries_max: %zu", dbuf_nentries_max);
-	XNVME_DEBUG("INFO: dbuf_nbytes: %zu", dbuf_nbytes);
-
-	if (!dbuf_nentries_max) {
+	if (geo->mdts_nbytes < hdr_nbytes + report->zrent_nbytes) {
 		xnvme_buf_virt_free(report);
+		errno = EINVAL;
 		return NULL;
 	}
+	dbuf_nentries_max = XNVME_MIN_U64(report->nentries,
+					  (geo->mdts_nbytes - hdr_nbytes) / report->zrent_nbytes);
+	dbuf_nbytes = hdr_nbytes + dbuf_nentries_max * report->zrent_nbytes;
 
 	// Allocate device buffer for mgmt-recv commands
 	dbuf = xnvme_buf_alloc(dev, dbuf_nbytes);
@@ -152,50 +126,36 @@ xnvme_znd_report_from_dev(struct xnvme_dev *dev, uint64_t slba, size_t limit, ui
 	action = report->extended ? XNVME_SPEC_ZND_CMD_MGMT_RECV_ACTION_REPORT_EXTENDED
 				  : XNVME_SPEC_ZND_CMD_MGMT_RECV_ACTION_REPORT;
 
-	for (uint64_t zslba = report->zslba; zslba <= report->zelba;) {
-		struct xnvme_spec_znd_report_hdr *hdr = (void *)dbuf;
-		size_t nentries =
-			XNVME_MIN(dbuf_nentries_max, ((report->zelba - zslba) / geo->nsect) + 1);
-
-		XNVME_DEBUG("INFO: nentries: %zu", nentries);
-		if ((!nentries) || (nentries > dbuf_nentries_max)) {
-			XNVME_DEBUG("ERR: invalid nentries");
-			break;
-		}
+	for (size_t offset = 0; offset < report->nentries;) {
+		const struct xnvme_spec_znd_report_hdr *hdr = dbuf;
+		const size_t nentries = XNVME_MIN_U64(dbuf_nentries_max, report->nentries - offset);
+		const size_t nbytes = nentries * report->zrent_nbytes;
+		const uint64_t zslba = report->zslba + offset * geo->nsect;
 
 		err = xnvme_znd_mgmt_recv(&ctx, nsid, zslba, action,
-					  XNVME_SPEC_ZND_CMD_MGMT_RECV_SF_ALL, 0x0, dbuf,
-					  dbuf_nbytes);
-		if (err || xnvme_cmd_ctx_cpl_status(&ctx)) {
-			XNVME_DEBUG("FAILED: xnvme_znd_mgmt_recv()");
-			xnvme_buf_virt_free(report);
-			xnvme_buf_free(dev, dbuf);
-			errno = err ? -err : EIO;
-			return NULL;
-		}
-		XNVME_DEBUG("INFO: hdr->nzones: %" PRIu64, hdr->nzones);
-
-		if (nentries > hdr->nzones) {
-			XNVME_DEBUG("ERR: invalid nentries");
-			break;
+					  XNVME_SPEC_ZND_CMD_MGMT_RECV_SF_ALL, 1, dbuf,
+					  hdr_nbytes + nbytes);
+		if (err || xnvme_cmd_ctx_cpl_status(&ctx) || hdr->nzones != nentries) {
+			goto fail;
 		}
 
-		// Skip the header and copy the remainder
-		err = xnvme_buf_memcpy(
-			report->storage + ((zslba - slba) / geo->nsect) * report->zrent_nbytes,
-			((uint8_t *)dbuf) + sizeof(struct xnvme_spec_znd_report_hdr),
-			report->zrent_nbytes * nentries);
+		err = xnvme_buf_memcpy(report->storage + offset * report->zrent_nbytes,
+				       (uint8_t *)dbuf + hdr_nbytes, nbytes);
 		if (err) {
-			XNVME_DEBUG("FAILED: xnvme_buf_memcpy(), err: %d", err);
-			break;
+			goto fail;
 		}
-
-		zslba += nentries * geo->nsect;
+		offset += nentries;
 	}
 
 	xnvme_buf_free(dev, dbuf);
 
 	return report;
+
+fail:
+	xnvme_buf_free(dev, dbuf);
+	xnvme_buf_virt_free(report);
+	errno = err < 0 ? -err : EIO;
+	return NULL;
 }
 
 int

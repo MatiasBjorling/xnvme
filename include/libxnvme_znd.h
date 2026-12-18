@@ -234,9 +234,10 @@ xnvme_znd_report_get_descr(const struct xnvme_znd_report *report, uint32_t index
  * xnvme_buf_virt_free()
  *
  * @param dev Device handle obtained with xnvme_dev_open()
- * @param slba LBA of the first zone in the report
- * @param limit when 0 then provide a report for all zones start from slba.
- * Otherwise, provide a report for [slba, slba+limit]
+ * @param slba LBA in the first zone to report
+ * @param limit Maximum number of entries, or 0 for all remaining zones. The
+ * report stops at the end of the namespace. A limit larger than the total
+ * number of zones is invalid.
  * @param extended When 0, the "regular" report is provided. When 1, then the
  * Extended Report is provided, if supported by device.
  *
