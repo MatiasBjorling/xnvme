@@ -209,6 +209,22 @@ xnvme_be_liburing_ucmd_reap(struct xnvme_queue *q, struct xnvme_cmd_ctx **comple
 }
 #endif
 
+#if defined(NVME_URING_CMD_IO) || defined(NVME_URING_CMD_IO_VEC)
+static inline uint8_t
+ucmd_sqe_flags(const struct xnvme_queue_liburing *queue, const struct xnvme_cmd_ctx *ctx)
+{
+	uint8_t flags = queue->poll_sq ? IOSQE_FIXED_FILE : 0;
+
+	// Passthrough bypasses block-layer zone write plugging. A regular write
+	// must not race a preceding write to the same write pointer on this ring.
+	if (ctx->cmd.common.opcode == XNVME_SPEC_NVM_OPC_WRITE &&
+	    ctx->dev->geo.type == XNVME_GEO_ZONED) {
+		flags |= IOSQE_IO_DRAIN;
+	}
+	return flags;
+}
+#endif
+
 #ifdef NVME_URING_CMD_IO
 static int
 xnvme_be_liburing_ucmd_io(struct xnvme_cmd_ctx *ctx, void *dbuf, size_t dbuf_nbytes, void *mbuf,
@@ -226,7 +242,7 @@ xnvme_be_liburing_ucmd_io(struct xnvme_cmd_ctx *ctx, void *dbuf, size_t dbuf_nby
 
 	sqe->opcode = IORING_OP_URING_CMD;
 	sqe->off = NVME_URING_CMD_IO;
-	sqe->flags = queue->poll_sq ? IOSQE_FIXED_FILE : 0;
+	sqe->flags = ucmd_sqe_flags(queue, ctx);
 	// NOTE: we only ever register a single file, the raw device, so the
 	// provided index will always be 0
 	sqe->fd = queue->poll_sq ? 0 : state->posix.fd;
@@ -282,7 +298,7 @@ xnvme_be_liburing_ucmd_iov(struct xnvme_cmd_ctx *ctx, struct iovec *dvec, size_t
 
 	sqe->opcode = IORING_OP_URING_CMD;
 	sqe->off = NVME_URING_CMD_IO_VEC;
-	sqe->flags = queue->poll_sq ? IOSQE_FIXED_FILE : 0;
+	sqe->flags = ucmd_sqe_flags(queue, ctx);
 	// NOTE: we only ever register a single file, the raw device, so the
 	// provided index will always be 0
 	sqe->fd = queue->poll_sq ? 0 : state->posix.fd;
