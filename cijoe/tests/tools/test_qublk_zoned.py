@@ -33,6 +33,9 @@ ZONE_HELPERS = [
     "zinfo() {",
     f"  blkzone report -o $1 -c 1 {UBLK_NODE} | sed 's/,//g; s/zcond:/zcond: /' |",
     "  { read -r _ s _ l _ c _ w _ _ _ cond _;",
+    # Newer blkzone hides the write pointer of a full zone. Only normalize
+    # that exact representation; older versions must report the zone length.
+    f'    if [ "$w" = N/A ] && [ "${{cond%%(*}}" = {ZONE_COND_FULL} ]; then w=$l; fi',
     '    echo "$((s)) $((l)) $((c)) $((w)) ${cond%%(*}"; }',
     "}",
     "zexpect() {",
