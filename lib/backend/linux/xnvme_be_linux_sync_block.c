@@ -198,9 +198,7 @@ _zrasf_to_state(enum xnvme_spec_znd_cmd_mgmt_recv_action_sf zrasf)
  * partial=0: number of zones from and including slba matching zrasf on device
  * partial=1: number of zones from and including slba matching zrasf in dbuf
  *
- * When partial=0: then NVMe does something that Linux Zoned does not, so we
- * need to receive the entire report and filter it.
- * When partial=1, then NVMe has the same behavior as Linux Zoned.
+ * Only a non-partial, filtered request needs to scan past the last slot.
  */
 static int
 _lzbd_zone_mgmt_recv(struct xnvme_cmd_ctx *ctx, void *dbuf, size_t dbuf_nbytes)
@@ -209,8 +207,10 @@ _lzbd_zone_mgmt_recv(struct xnvme_cmd_ctx *ctx, void *dbuf, size_t dbuf_nbytes)
 	struct xnvme_spec_znd_report_hdr *nvme_rprt = (void *)dbuf;
 	struct xnvme_spec_znd_descr *nvme_descr = (void *)dbuf + sizeof(*nvme_rprt);
 	struct blk_zone_report *lzbd_rprt = NULL;
-	uint64_t nzones_per_cmd = 64;
-	uint64_t nzones_dev = 0;
+	const int zone_state = _zrasf_to_state(ctx->cmd.znd.mgmt_recv.zrasf);
+	const bool partial = ctx->cmd.znd.mgmt_recv.partial;
+	uint64_t first, end;
+	uint32_t nzones_per_cmd;
 	uint32_t dbuf_nzones;
 	int err;
 
@@ -228,36 +228,36 @@ _lzbd_zone_mgmt_recv(struct xnvme_cmd_ctx *ctx, void *dbuf, size_t dbuf_nbytes)
 		return -ENOSYS;
 	}
 
-	err = xnvme_be_linux_block_nrzones(ctx->dev, &nzones_dev);
-	if (err) {
-		XNVME_DEBUG("FAILED: xnvme_be_linux_block_nrzones(), err: %d", err);
-		return -EIO;
+	first = ctx->cmd.znd.mgmt_recv.slba / geo->nsect;
+	if (first >= geo->nzone || zone_state < 0) {
+		return -EINVAL;
 	}
 	memset(dbuf, 0, dbuf_nbytes);
 
 	dbuf_nzones = (dbuf_nbytes - sizeof(*nvme_rprt)) / sizeof(*nvme_descr);
 
-	// Special-case; e.g. asking "how-many-zones" and no room for entries
-	if ((ctx->cmd.znd.mgmt_recv.zrasf == XNVME_SPEC_ZND_CMD_MGMT_RECV_SF_ALL) &&
-	    (dbuf_nzones == 0)) {
-		nvme_rprt->nzones = nzones_dev;
+	end = geo->nzone;
+	if (!zone_state) {
+		end = XNVME_MIN_U64(end, first + dbuf_nzones);
+	}
+	if (end == first || (partial && !dbuf_nzones)) {
+		nvme_rprt->nzones = partial ? 0 : geo->nzone - first;
 		return 0;
 	}
 
-	// General-case: scan through the report, accumulate nzones and
-	// populate descriptors
+	nzones_per_cmd = XNVME_MIN_U64(64, end - first);
 	err = _lzbd_ioctl_rprt_alloc(nzones_per_cmd, &lzbd_rprt);
 	if (err) {
 		XNVME_DEBUG("FAILED: _lzbd_ioctl_rprt_alloc(), err: %d", err);
 		return -EIO;
 	}
 
-	nvme_rprt->nzones = 0;
-	for (uint64_t zidx = 0; zidx < nzones_dev; zidx += nzones_per_cmd) {
-		uint64_t zslba = ctx->cmd.znd.mgmt_recv.slba + zidx * geo->nsect;
+	for (uint64_t zidx = first; zidx < end; zidx += lzbd_rprt->nr_zones) {
+		uint64_t zslba = zidx * geo->nsect;
 
-		err = _lzbd_ioctl_rprt(ctx->dev, zslba, nzones_per_cmd, lzbd_rprt);
-		if (err) {
+		err = _lzbd_ioctl_rprt(ctx->dev, zslba, XNVME_MIN_U64(nzones_per_cmd, end - zidx),
+				       lzbd_rprt);
+		if (err || !lzbd_rprt->nr_zones) {
 			XNVME_DEBUG("FAILED: _lzbd_ioctl_rprt(), err: %d", err);
 			XNVME_DEBUG("INFO: zidx: %zu, zslba: 0x%lx", zidx, zslba);
 			err = -EIO;
@@ -265,29 +265,22 @@ _lzbd_zone_mgmt_recv(struct xnvme_cmd_ctx *ctx, void *dbuf, size_t dbuf_nbytes)
 		}
 
 		for (uint64_t i = 0; i < lzbd_rprt->nr_zones; ++i) {
-			int zone_state = _zrasf_to_state(ctx->cmd.znd.mgmt_recv.zrasf);
 			uint64_t cur = nvme_rprt->nzones;
 
-			///< Accumulate nzones
-			if (!((!zone_state) || (zone_state == lzbd_rprt->zones[i].cond))) {
-				XNVME_DEBUG("INFO: skipping i: %zu", i);
+			if (zone_state && zone_state != lzbd_rprt->zones[i].cond) {
 				continue;
 			}
-			++(nvme_rprt->nzones);
-
-			///< Populate descriptor
-			if (cur >= dbuf_nzones) {
-				XNVME_DEBUG("INFO: no more room!");
-				if (ctx->cmd.znd.mgmt_recv.partial) {
-					break;
-				} else {
-					continue;
-				}
+			if (cur < dbuf_nzones) {
+				_lzbd_ioctl_zblk_to_descr(ctx->dev, lzbd_rprt,
+							  &lzbd_rprt->zones[i], &nvme_descr[cur]);
 			}
-
-			_lzbd_ioctl_zblk_to_descr(ctx->dev, lzbd_rprt, &lzbd_rprt->zones[i],
-						  &nvme_descr[cur]);
+			if (++nvme_rprt->nzones == dbuf_nzones && partial) {
+				goto exit;
+			}
 		}
+	}
+	if (!zone_state && !partial) {
+		nvme_rprt->nzones = geo->nzone - first;
 	}
 
 exit:
