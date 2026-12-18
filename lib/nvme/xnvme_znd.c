@@ -386,12 +386,12 @@ xnvme_znd_log_changes_from_dev(struct xnvme_dev *dev)
 		return NULL;
 	}
 
-	// Retrieve Changed Zone Information List for namespace with nsid=1
 	err = xnvme_adm_log(&ctx, XNVME_SPEC_LOG_ZND_CHANGES, 0, 0, xnvme_dev_get_nsid(dev), 0,
 			    log, log_nbytes);
 	if (err || xnvme_cmd_ctx_cpl_status(&ctx)) {
-		XNVME_DEBUG("FAILED: xnvme_adm_log(XNVME_SPEC_LOG_TBD_ZCHG)");
+		XNVME_DEBUG("FAILED: xnvme_adm_log(XNVME_SPEC_LOG_ZND_CHANGES)");
 		xnvme_buf_free(dev, log);
+		errno = err < 0 ? -err : EIO;
 		return NULL;
 	}
 

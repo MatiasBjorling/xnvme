@@ -214,7 +214,7 @@ exit:
 static int
 cmd_changes(struct xnvme_cli *cli)
 {
-	const struct xnvme_spec_idfy_ctrlr *idfy_ctrlr = xnvme_dev_get_ctrlr_css(cli->args.dev);
+	const struct xnvme_spec_idfy_ctrlr *idfy_ctrlr = xnvme_dev_get_ctrlr(cli->args.dev);
 	struct xnvme_spec_znd_log_changes *changes = NULL;
 	int err;
 
@@ -222,7 +222,7 @@ cmd_changes(struct xnvme_cli *cli)
 
 	if (!xnvme_bits_get(idfy_ctrlr->oaes, XNVME_SPEC_IDFY_CTRLR_OAES_ZONE_CHANGES)) {
 		xnvme_cli_pinf("Zoned Changes log page is an optional feature");
-		xnvme_cli_pinf("This devices does not support it; expect failure");
+		xnvme_cli_pinf("This device does not advertise it; expect failure");
 	}
 
 	changes = xnvme_znd_log_changes_from_dev(cli->args.dev);

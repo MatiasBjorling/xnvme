@@ -18,8 +18,14 @@ def test_info(cijoe, device, be_opts, cli_args):
 
 @xnvme_parametrize(labels=["zns", "changes_log"], opts=["be", "admin"])
 def test_changes(cijoe, device, be_opts, cli_args):
-    err, _ = cijoe.run(f"xnvme test zns changes {cli_args}")
-    assert not err
+    err, state = cijoe.run(f"xnvme test zns changes {cli_args}")
+    if be_opts["admin"] == "block":
+        # Linux block admin cannot issue Get Log Page (ENOSYS).
+        assert err and "'xnvme_znd_log_changes_from_dev()': {errno: -38," in state.output()
+    else:
+        assert not err, state.output()
+        assert "nidents:" in state.output()
+        assert "expect failure" not in state.output()
 
 
 @xnvme_parametrize(labels=["zns"], opts=["be", "admin"])

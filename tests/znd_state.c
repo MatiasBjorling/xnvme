@@ -73,20 +73,19 @@ static int
 cmd_changes(struct xnvme_cli *cli)
 {
 	struct xnvme_dev *dev = cli->args.dev;
-	const struct xnvme_spec_idfy_ctrlr *idfy_ctrlr = xnvme_dev_get_ctrlr_css(dev);
+	const struct xnvme_spec_idfy_ctrlr *idfy_ctrlr = xnvme_dev_get_ctrlr(dev);
 	struct xnvme_spec_znd_log_changes *changes;
 	int err = 0;
 
 	if (!xnvme_bits_get(idfy_ctrlr->oaes, XNVME_SPEC_IDFY_CTRLR_OAES_ZONE_CHANGES)) {
-		XNVME_DEBUG("INFO: skipping; not supported");
-		xnvme_cli_pinf("LGTM");
-		return 0;
+		xnvme_cli_pinf("Changed Zone List not advertised");
+		return -ENOTSUP;
 	}
 
 	changes = xnvme_znd_log_changes_from_dev(dev);
 	if (!changes) {
-		xnvme_cli_perr("xnvme_znd_log_changes_from_dev(), errno: %d", errno);
-		err = errno;
+		err = -errno;
+		xnvme_cli_perr("xnvme_znd_log_changes_from_dev()", err);
 		goto exit;
 	}
 	xnvme_buf_free(dev, changes);
